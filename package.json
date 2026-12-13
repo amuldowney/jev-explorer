@@ -1,0 +1,25 @@
+{
+  "dependencies": {
+    "@typesafe-ai/sdk": "0.7.0",
+    "cheerio": "1.2.0",
+    "playwright": "1.64.0"
+  },
+  "name": "jev-explorer",
+  "type": "module",
+  "version": "0.1.0",
+  "scripts": {
+    "test": "node --experimental-strip-types --test *.test.ts",
+    "check": "tsc --noEmit",
+    "start": "node --experimental-strip-types cli.ts"
+  },
+  "bin": {
+    "jev-explorer": "cli.ts"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "typescript": "7.0.2"
+  }
+}
