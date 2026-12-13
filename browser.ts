@@ -2,7 +2,12 @@ import type { Browser, Page } from "playwright";
 import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 
-export type Action = { ref: string; label: string; href: string };
+export type Action = {
+  ref: string;
+  label: string;
+  href: string;
+  formLink?: boolean;
+};
 export async function session(
   browser: Browser,
   start: string,
@@ -29,13 +34,49 @@ export async function session(
     if (p !== page) void p.close().catch(() => {});
   });
   await ctx.routeWebSocket("**/*", (ws) => ws.close());
+  let allowedRequests = 0;
+  let blockedRequests = 0;
+  const blockedDiagnostics = new Map<
+    string,
+    { index: number; count: number }
+  >();
+  let overflowCount = 0;
+  let requestBudgetReached = false;
+  // Blocked traffic has its own diagnostics cap and never spends the allowed GET budget.
+  const blockedRequestBudget = 1000;
+  const blockedDiagnosticLimit = 47;
+  function recordBlocked(message: string) {
+    if (blockedRequests >= blockedRequestBudget) {
+      if (!blocked.includes("Blocked request budget reached"))
+        blocked.push("Blocked request budget reached");
+      return;
+    }
+    blockedRequests++;
+    const previous = blockedDiagnostics.get(message);
+    if (previous) {
+      previous.count++;
+      blocked[previous.index] = `${message} (${previous.count} requests)`;
+    } else if (blockedDiagnostics.size < blockedDiagnosticLimit) {
+      blockedDiagnostics.set(message, { index: blocked.length, count: 1 });
+      blocked.push(message);
+    } else {
+      overflowCount++;
+      const summary = `Additional blocked requests: ${overflowCount}`;
+      const overflowIndex = blocked.findIndex((item) =>
+        item.startsWith("Additional blocked requests:"),
+      );
+      if (overflowIndex === -1) blocked.push(summary);
+      else blocked[overflowIndex] = summary;
+    }
+  }
+  function recordRequestBudgetReached() {
+    if (requestBudgetReached) return;
+    requestBudgetReached = true;
+    blocked.push("Request budget reached");
+  }
   await ctx.route("**/*", async (route) => {
     const r = route.request(),
       u = new URL(r.url());
-    if (--limit < 0) {
-      if (limit === -1) blocked.push("Request budget reached");
-      return route.abort();
-    }
     const dataRead =
       dataOrigins.includes(u.origin) &&
       ["fetch", "xhr"].includes(r.resourceType()) &&
@@ -48,10 +89,14 @@ export async function session(
       unsafe(u.pathname + u.search) ||
       (r.isNavigationRequest() && r.frame() !== page.mainFrame())
     ) {
-      if (blocked.length < 50)
-        blocked.push(`Blocked ${r.method()} ${u.origin}${u.pathname}`);
+      recordBlocked(`Blocked ${r.method()} ${u.origin}${u.pathname}`);
       return route.abort();
     }
+    if (allowedRequests >= limit) {
+      recordRequestBudgetReached();
+      return route.abort();
+    }
+    allowedRequests++;
     // Surface each redirect to the browser rather than following it outside the policy.
     try {
       const response = await route.fetch({ maxRedirects: 0, timeout: 10000 });
@@ -78,17 +123,48 @@ async function target(page: Page, ref: string, label: string) {
   const info = await el.evaluate(
     (node) => {
       const a = node.closest("a");
+      const form = a?.closest("form") ?? node.closest("form");
       const modal = document.querySelector(
         'dialog:modal,[role="dialog"][aria-modal="true"]:not([hidden])',
       );
+      let scripted = false;
+      for (
+        let parent: Element | null = node;
+        parent;
+        parent = parent.parentElement
+      ) {
+        if (
+          [...parent.attributes].some((attribute) =>
+            /^on/i.test(attribute.name),
+          )
+        ) {
+          scripted = true;
+          break;
+        }
+      }
       return {
         href: a?.href ?? "",
+        formLink: !!form,
         bad:
           (!!modal && !modal.contains(node)) ||
-          !!node.closest(
-            "form,[download],[form],[disabled],[aria-disabled=true]",
+          !!node.closest("[download],[form],[disabled],[aria-disabled=true]") ||
+          (form !== null &&
+            (!a ||
+              Array.from(form.elements).some(
+                (el) => !el.matches('input[type="hidden"]'),
+              ) ||
+              [...form.attributes].some((attribute) =>
+                /^on/i.test(attribute.name),
+              ))) ||
+          !!(
+            a &&
+            (!a.hasAttribute("href") ||
+              a.hasAttribute("download") ||
+              a.hasAttribute("ping") ||
+              a.hasAttribute("form") ||
+              (!!a.target && a.target !== "_self"))
           ) ||
-          !!(a?.target && a.target !== "_self"),
+          (!!a && scripted),
         display: node.matches(
           "summary,[role=tab],[aria-expanded],[aria-controls],[aria-haspopup]",
         ),
@@ -114,7 +190,7 @@ async function target(page: Page, ref: string, label: string) {
     )
   )
     return;
-  return { ref, label, href: info.href };
+  return { ref, label, href: info.href, formLink: info.formLink };
 }
 export async function observe(p: Page) {
   await p.waitForLoadState("domcontentloaded");
@@ -123,7 +199,7 @@ export async function observe(p: Page) {
   const snapshot = await p.ariaSnapshot({ mode: "ai" });
   const actions: Action[] = [];
   for (const [, role, name, ref] of snapshot.matchAll(
-    /^\s*- (link|button|tab|menuitem|generic) "(.+?)" .*?\[ref=((?:f\d+)?e\d+)\]/gm,
+    /^\s*- '?(link|button|tab|menuitem|generic) "(.+?)" .*?\[ref=((?:f\d+)?e\d+)\]/gm,
   )) {
     const action = await target(p, ref, `${role}: ${name}`).catch(
       () => undefined,
@@ -146,8 +222,22 @@ export async function press(p: Page, a: Action) {
   const current = (await observe(p)).actions.find(
     (x) => x.ref === a.ref && x.label === a.label,
   );
-  if (!current || current.href !== a.href) throw Error("Target changed");
-  await p.getByRef(a.ref).click({ timeout: 2200 });
+  if (!current || current.href !== a.href || current.formLink !== a.formLink)
+    throw Error("Target changed");
+  if (current.href && current.formLink) {
+    const target = new URL(current.href);
+    const currentUrl = new URL(p.url());
+    if (
+      target.origin !== currentUrl.origin ||
+      !/^https?:$/.test(target.protocol) ||
+      target.username ||
+      target.password
+    )
+      throw Error("Unsafe navigation target");
+    await p.goto(target.href, { timeout: 5000 });
+  } else {
+    await p.getByRef(a.ref).click({ timeout: 2200 });
+  }
 }
 export async function capture(p: Page, s: Screen, dir: string) {
   await mkdir(dir, { recursive: true });

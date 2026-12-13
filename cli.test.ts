@@ -21,3 +21,15 @@ test("CLI explains budgets and rejects invalid scopes before opening a browser",
     assert.match(r.stderr, /HTTP|Unknown viewport|Expected/);
   }
 });
+
+test("CLI lists local queries and rejects unknown modes before live work", () => {
+  const invoke = (...args: string[]) =>
+    spawnSync(
+      process.execPath,
+      ["--experimental-strip-types", "cli.ts", ...args],
+      { encoding: "utf8", env: { ...process.env, TYPESAFE_API_KEY: "" } },
+    );
+  assert.match(invoke("--help").stdout, /compare RUN/);
+  assert.match(invoke("--demo", "--mode", "invalid").stderr, /Unknown mode/);
+  assert.match(invoke("rank", "run", "topic").stderr, /--send-to-jev/);
+});

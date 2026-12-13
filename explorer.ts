@@ -1,3 +1,5 @@
+import { saveEvidence } from "./bundle.ts";
+import type { Mode } from "./modes.ts";
 import { chromium } from "playwright";
 import { runsDirectory } from "./storage.ts";
 import {
@@ -31,6 +33,7 @@ export async function output() {
   return dir;
 }
 type Config = {
+  mode?: Mode;
   url: string;
   goal: string;
   views: string[];
@@ -42,6 +45,7 @@ type Config = {
   dir: string;
 };
 type State = {
+  quality?: string;
   id: string;
   viewport: string;
   title: string;
@@ -65,7 +69,8 @@ export async function explore(
     edges: Edge[] = [],
     stops: string[] = [],
     missed: string[] = [];
-  const run = { url, goal, states, edges, stops, missed, failed: false };
+  const mode = config.mode ?? "explore";
+  const run = { mode, url, goal, states, edges, stops, missed, failed: false };
   const objectives = goal
     .split(/[;\n]/)
     .map((x) => x.trim())
@@ -141,10 +146,28 @@ export async function explore(
         let actions = screen.actions;
         let first = true;
         try {
+          const evidence = await saveEvidence(
+            p,
+            folder,
+            { id, url: screen.url },
+            screen.snapshot,
+          );
+          const q = evidence.quality;
+          state.quality = q.status;
+          if (q.status !== "ready") {
+            state.decision = q.status;
+            stops.push(`${viewport} ${id}: ${q.status} — ${q.reason}`);
+            if (["blank", "unverified"].includes(q.status)) run.failed = true;
+            return;
+          }
+          // A link to the identical document is not a useful research branch.
+          if (mode === "research" || mode === "data")
+            actions = actions.filter((a) => a.href !== screen.url);
           do {
             checkLimits();
             if (remaining-- <= 0) throw Error("Decision budget reached");
             const verdict = await judge({
+              mode,
               goal,
               objectives,
               path: labels,
@@ -171,7 +194,13 @@ export async function explore(
               if (verdict.blocked)
                 stops.push(`${viewport} ${id}: blocked screen`);
             }
-            if (!next || verdict.blocked || seen.size >= limit) return;
+            if (
+              !next ||
+              verdict.blocked ||
+              seen.size >= limit ||
+              (mode === "research" && covered.size === objectives.length)
+            )
+              return;
             checkLimits();
             const index = screen.actions.indexOf(next);
             if (index < 0 || !actions.includes(next))
@@ -204,7 +233,11 @@ export async function explore(
             );
             actions = verdict.alternatives;
             first = false;
-          } while (actions.length && seen.size < limit);
+          } while (
+            actions.length &&
+            seen.size < limit &&
+            !(mode === "research" && covered.size === objectives.length)
+          );
         } finally {
           await writeFile(folder + "/metadata.json", json(state));
         }
@@ -212,7 +245,7 @@ export async function explore(
       try {
         await visit(await root(), []);
         stops.push(
-          `${viewport}: ${seen.size >= limit ? "State limit reached" : "No more selected branches"}`,
+          `${viewport}: ${mode === "research" && covered.size === objectives.length ? "Research objectives assessed as covered" : seen.size >= limit ? "State limit reached" : "No more selected branches"}`,
         );
       } catch (e) {
         run.failed = true;

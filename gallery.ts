@@ -11,6 +11,7 @@ export type Report = {
     path: string[];
     covered: string[];
     value: number;
+    quality?: string;
     decision: string;
     probabilities: Record<string, number>;
   }[];
@@ -82,9 +83,10 @@ function renderProbability(name: string, value: number): string {
   </li>`;
 }
 
-function renderArtifacts(base: string | undefined): string {
+function renderArtifacts(base: string | undefined, quality?: string): string {
   if (!base) return `<p class="artifact-note">Capture files unavailable for this state ID.</p>`;
   const artifacts = [
+    ...(quality ? ["quality", "content", "sections", "tables", "links"].map(key => [key, `${key}.json`, `${key} data`]) : []),
     ["Rendered HTML", "rendered.html", "untrusted rendered HTML"],
     ["Accessibility", "accessibility.yaml", "accessibility report"],
     ["Actions", "actions.json", "actions data"],
@@ -159,7 +161,8 @@ export function gallery(run: Report): string {
             <h4>Goal coverage</h4>
             ${state.covered.length ? `<ul>${state.covered.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>` : `<p class="empty-note">No coverage noted for this state.</p>`}
           </section>
-          ${renderArtifacts(base)}
+          ${state.quality ? `<p>Capture quality: ${escapeHtml(state.quality)}</p>` : ""}
+          ${renderArtifacts(base, state.quality)}
         </div>
       </article>`;
     }).join("");

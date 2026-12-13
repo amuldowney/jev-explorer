@@ -90,6 +90,126 @@ test("approved data origin can populate a delayed table but not load scripts, na
   assert.deepEqual(hits, ["GET /stats"]);
 });
 
+test("plain same-origin links in forms navigate without submitting the form", async (t) => {
+  const requests: string[] = [];
+  const server = createServer((req, res) => {
+    requests.push(`${req.method} ${req.url}`);
+    res.setHeader("content-type", "text/html");
+    res.end(
+      req.url === "/"
+        ? `<form action="/write" method="post"><a href="/guide">Guide</a></form>
+           <form onsubmit="fetch('/write',{method:'POST'})"><a href="/handler">Handler</a></form>
+           <form><input name="q"><a href="/control">Control</a></form>
+           <a href="javascript:fetch('/write',{method:'POST'})">Script URL</a>
+           <a href="/guide" download>Download</a>
+           <a href="/guide" onclick="fetch('/write',{method:'POST'})">Scripted</a>
+           <a href="https://example.org/guide">Off origin</a>
+           <button>Delete</button>`
+        : `<h1>Guide</h1>`,
+    );
+  }).listen(0, "127.0.0.1");
+  t.after(() => server.close());
+  await once(server, "listening");
+  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/`;
+  const b = await chromium.launch();
+  t.after(() => b.close());
+  const p = await session(b, url, "desktop", 20, []);
+  await p.goto(url);
+  const screen = await observe(p);
+  assert.deepEqual(
+    screen.actions.map((action) => action.label),
+    ["link: Guide"],
+  );
+  await press(p, screen.actions[0]);
+  assert.equal(new URL(p.url()).pathname, "/guide");
+  assert.deepEqual(requests, ["GET /", "GET /guide"]);
+});
+
+test("blocked cross-origin requests do not consume the allowed GET budget", async (t) => {
+  const server = createServer((req, res) => {
+    res.setHeader("content-type", "text/html");
+    res.end(
+      req.url === "/" ? `<a href="/next">Next</a>` : `<h1>Next page</h1>`,
+    );
+  }).listen(0, "127.0.0.1");
+  t.after(() => server.close());
+  await once(server, "listening");
+  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/`;
+  const b = await chromium.launch();
+  t.after(() => b.close());
+  const blocked: string[] = [];
+  const p = await session(b, url, "desktop", 4, blocked);
+  await p.goto(url);
+  await p.evaluate(
+    async (otherOrigin) => {
+      await Promise.all(
+        Array.from({ length: 20 }, () =>
+          fetch(`${otherOrigin}/blocked`).catch(() => null),
+        ),
+      );
+    },
+    url.replace("127.0.0.1", "localhost").replace(/\/$/, ""),
+  );
+  const action = (await observe(p)).actions[0];
+  assert.ok(action);
+  await press(p, action);
+  assert.equal(new URL(p.url()).pathname, "/next");
+  assert(!blocked.includes("Request budget reached"));
+});
+
+test("allowed GET exhaustion retains its exact diagnostic marker", async (t) => {
+  const server = createServer((_, res) => {
+    res.setHeader("content-type", "text/html");
+    res.end("<h1>Local page</h1>");
+  }).listen(0, "127.0.0.1");
+  t.after(() => server.close());
+  await once(server, "listening");
+  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/`;
+  const b = await chromium.launch();
+  t.after(() => b.close());
+  const blocked: string[] = [];
+  const p = await session(b, url, "desktop", 1, blocked);
+  await p.goto(url);
+  await assert.rejects(p.goto(`${url}extra`));
+  assert.deepEqual(blocked, ["Request budget reached"]);
+});
+
+test("repeated blocked requests are represented by bounded aggregate diagnostics", async (t) => {
+  const server = createServer((req, res) => {
+    res.setHeader("content-type", "text/html");
+    res.end(`<h1>Local page</h1>`);
+  }).listen(0, "127.0.0.1");
+  t.after(() => server.close());
+  await once(server, "listening");
+  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/`;
+  const b = await chromium.launch();
+  t.after(() => b.close());
+  const blocked: string[] = [];
+  const p = await session(b, url, "desktop", 100, blocked);
+  await p.goto(url);
+  await p.evaluate(
+    async (otherOrigin) => {
+      await Promise.all([
+        ...Array.from({ length: 20 }, () =>
+          fetch(`${otherOrigin}/blocked`).catch(() => null),
+        ),
+        ...Array.from({ length: 60 }, (_, i) =>
+          fetch(`${otherOrigin}/blocked/${i}`).catch(() => null),
+        ),
+      ]);
+    },
+    url.replace("127.0.0.1", "localhost").replace(/\/$/, ""),
+  );
+  assert.ok(blocked.length <= 50);
+  assert.equal(
+    blocked.filter((item) => item.endsWith("/blocked (20 requests)")).length,
+    1,
+  );
+  assert.ok(
+    blocked.some((item) => item.startsWith("Additional blocked requests:")),
+  );
+});
+
 test("full page captures below-fold content in a scrolling body", async (t) => {
   const { capture } = await import("./browser.ts");
   const { output } = await import("./explorer.ts");
@@ -113,4 +233,37 @@ test("full page captures below-fold content in a scrolling body", async (t) => {
     return Array.from(ctx.getImageData(20, 0, 1, 1).data);
   }, png.toString("base64"));
   assert.deepEqual(pixel, [255, 0, 0, 255]);
+});
+
+test("server-rendered schedule form with hidden state exposes only plain report URLs", async (t) => {
+  const b = await chromium.launch();
+  t.after(() => b.close());
+  const p = await b.newPage();
+  await p.route("**/*", (route) =>
+    route.fulfill({
+      contentType: "text/html",
+      body: `<form method="post"><input type="hidden" name="state" value="private"><a href="/report?game=1">Match Report</a><a href="/report?game=2">Match: Two</a><a href="/post" onclick="this.form.submit()">Submit</a></form>`,
+    }),
+  );
+  await p.goto("https://example.org/schedule");
+  const { actions } = await observe(p);
+  assert.deepEqual(
+    actions.map((a) => a.label),
+    ["link: Match Report", "link: Match: Two"],
+  );
+});
+
+test("ordinary application links keep client-side navigation outside forms", async (t) => {
+  const b = await chromium.launch();
+  t.after(() => b.close());
+  const p = await b.newPage();
+  await p.route("**/*", (r) =>
+    r.fulfill({
+      contentType: "text/html",
+      body: `<a href="/item">Item</a><script>document.querySelector('a').addEventListener('click',e=>{e.preventDefault();document.body.textContent='Opened in place'})</script>`,
+    }),
+  );
+  await p.goto("https://example.org/");
+  await press(p, (await observe(p)).actions[0]);
+  assert.equal(await p.locator("body").innerText(), "Opened in place");
 });
